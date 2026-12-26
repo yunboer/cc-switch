@@ -1977,6 +1977,45 @@ mod acp {
     const VALID_URL: &str = "https://accounts.google.com/o/oauth2/auth?client_id=cid&response_type=code&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=state-abc-123";
 
     #[test]
+    fn sanitize_stderr_redacts_oauth_secrets_and_preserves_error_text() {
+        use crate::services::agy_account::acp_login::sanitize_stderr;
+
+        let raw = concat!(
+            "Error: Account verification is required for your personal Antigravity plan. ",
+            "Verify your account to continue. (https://accounts.google.com/v3/signin/continue?plt=SECRET_PLT&x=1)\n",
+            "debug: code=4/0AeanS0SECRET_AUTH_CODE_1234567890 ",
+            "access_token=ya29.SECRET_ACCESS_TOKEN_1234567890 ",
+            "Authorization: Bearer SECRET_BEARER_TOKEN_1234567890"
+        );
+        let sanitized = sanitize_stderr(raw);
+        assert!(sanitized.contains(
+            "Error: Account verification is required for your personal Antigravity plan."
+        ));
+        assert!(sanitized.contains("https://accounts.google.com/v3/signin/continue?<redacted>"));
+        for secret in [
+            "SECRET_PLT",
+            "SECRET_AUTH_CODE",
+            "SECRET_ACCESS_TOKEN",
+            "SECRET_BEARER_TOKEN",
+        ] {
+            assert!(!sanitized.contains(secret), "leaked {secret}: {sanitized}");
+        }
+        assert!(
+            !sanitized.contains('\n'),
+            "stderr detail must stay on one line"
+        );
+
+        let bare_code =
+            sanitize_stderr("failed with 4/0AeanS0SECRET_AUTH_CODE_1234567890 and stopped");
+        assert!(bare_code.contains("failed with <redacted-code> and stopped"));
+        assert!(!bare_code.contains("SECRET_AUTH_CODE"));
+
+        let ordinary = sanitize_stderr("unexpected_error_during_antigravity_login");
+        assert_eq!(ordinary, "unexpected_error_during_antigravity_login");
+        assert_eq!(sanitize_stderr("  \n "), "");
+    }
+
+    #[test]
     fn windows_native_exe_check_only_matches_exe() {
         use std::path::Path;
         assert!(is_windows_native_exe(Path::new("agy.exe")));
@@ -2164,7 +2203,12 @@ mod acp {
         // 1. 跨 chunk 切分的无换行多 Plan 提示可被识别并触发通知，且继续排空剩余输出。
         let (mut writer, reader) = tokio::io::duplex(256);
         let (tx, rx) = tokio::sync::watch::channel(false);
-        let drain_task = tokio::spawn(drain_output_with_plan_detection(reader, true, Some(tx)));
+        let drain_task = tokio::spawn(drain_output_with_plan_detection(
+            reader,
+            true,
+            Some(tx),
+            None,
+        ));
 
         writer
             .write_all(b"Multiple plans found.\nEnter pl")
@@ -2183,7 +2227,12 @@ mod acp {
         // 2. 正常输出在没有多 Plan 提示时关闭 EOF，wait_for_plan_prompt 不得误触发。
         let (mut writer, reader) = tokio::io::duplex(256);
         let (tx, rx) = tokio::sync::watch::channel(false);
-        let drain_task = tokio::spawn(drain_output_with_plan_detection(reader, true, Some(tx)));
+        let drain_task = tokio::spawn(drain_output_with_plan_detection(
+            reader,
+            true,
+            Some(tx),
+            None,
+        ));
         writer
             .write_all(b"Signed in successfully.\n")
             .await
@@ -2482,7 +2531,7 @@ exit 0
 
         #[tokio::test]
         #[serial_test::serial]
-        async fn nonzero_exit_fails_without_leaking_raw_output() {
+        async fn nonzero_exit_redacts_sensitive_stderr_before_showing_it() {
             let dir = tempfile::tempdir().unwrap();
             let bin = mock_agy(
                 dir.path(),
@@ -2490,7 +2539,7 @@ exit 0
                     r#"
 printf '%s\n' '{VALID_URL}'
 echo 'SECRET_STDOUT_TOKEN'
-echo 'SECRET_STDERR_TOKEN' >&2
+echo 'access_token=SECRET_STDERR_TOKEN' >&2
 exit 1
 "#
                 ),
@@ -2502,9 +2551,64 @@ exit 1
             let start = manager.start_login_acp(&bin).await.unwrap();
             let err = wait_poll(&manager, &start.flow_id).await.unwrap_err();
             let msg = err.to_string();
-            assert!(!msg.contains("SECRET_STDOUT_TOKEN"));
-            assert!(!msg.contains("SECRET_STDERR_TOKEN"));
+            assert!(msg.contains("access_token=<redacted>"), "{msg}");
+            assert!(!msg.contains("SECRET_STDOUT_TOKEN"), "{msg}");
+            assert!(!msg.contains("SECRET_STDERR_TOKEN"), "{msg}");
+            assert!(!msg.contains("需要先完成 Google 账号验证"), "{msg}");
             assert!(manager.poll_login(&start.flow_id).await.is_err());
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn cli_login_nonzero_exit_shows_redacted_verification_error_without_leaking_secrets()
+        {
+            use crate::services::agy_account::acp_login::InAppLoginMode;
+
+            let dir = tempfile::tempdir().unwrap();
+            let auth_code = "4/0AeanS0SECRET_AUTH_CODE_1234567890";
+            let plt_token = "SECRET_PLT_TOKEN_1234567890";
+            let access_token = "ya29.SECRET_ACCESS_TOKEN_1234567890";
+            let bin = write_script(
+                dir.path(),
+                "agy-verification-required",
+                &format!(
+                    r#"
+if [ "$1" = "login" ] && [ "$2" = "--no-browser" ]; then
+  printf '  %s\n' '{VALID_URL}'
+  IFS= read -r _line
+  printf '%s\n' 'Error: Account verification is required for your personal Antigravity plan. Verify your account to continue. Alternatively, select another available plan, or try signing in with a different personal Google account. (https://accounts.google.com/v3/signin/continue?plt={plt_token})' >&2
+  printf '%s\n' 'debug: code={auth_code} access_token={access_token} password=hunter2' >&2
+  exit 1
+fi
+exit 2
+"#
+                ),
+            );
+            let login = Arc::new(MemoryLogin::default());
+            let manager = AgyAccountManager::with_login_store(dir.path().to_path_buf(), login);
+
+            let start = manager
+                .start_login_in_app(&bin, InAppLoginMode::CliLoginNoBrowser)
+                .await
+                .unwrap();
+            manager
+                .submit_paste(&start.flow_id, auth_code)
+                .await
+                .unwrap();
+
+            let err = wait_poll(&manager, &start.flow_id).await.unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("Account verification is required"),
+                "real stderr must reach the UI: {msg}"
+            );
+            assert!(
+                msg.contains("Google 账号验证") || msg.contains("Google account verification"),
+                "verification failure must include clear guidance: {msg}"
+            );
+            for secret in [auth_code, plt_token, access_token, "hunter2"] {
+                assert!(!msg.contains(secret), "leaked {secret}: {msg}");
+            }
         }
 
         #[tokio::test]

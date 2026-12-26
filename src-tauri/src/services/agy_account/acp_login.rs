@@ -9,11 +9,12 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::{Duration, SystemTime};
 
 use futures::future::try_join3;
 use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
+use regex::Regex;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::ChildStdin;
 use tokio::sync::{oneshot, watch, Mutex};
@@ -32,6 +33,9 @@ const MAX_CODE_LEN: usize = 2_048;
 const HELP_TIMEOUT: Duration = Duration::from_secs(15);
 const LINK_WAIT: Duration = Duration::from_secs(30);
 const PLAN_SELECTION_PROMPT_MARKER: &[u8] = b"Enter plan number (";
+const MAX_STDERR_CAPTURE_BYTES: usize = 8 * 1024;
+const MAX_STDERR_DETAIL_CHARS: usize = 800;
+const REDACTED: &str = "<redacted>";
 
 type ProbeCacheEntry = (Option<SystemTime>, u64, bool);
 static ACP_LOGIN_SUPPORT_CACHE: LazyLock<std::sync::Mutex<HashMap<PathBuf, ProbeCacheEntry>>> =
@@ -504,6 +508,98 @@ fn login_over_error() -> AppError {
     )
 }
 
+static STDERR_URL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)https?://[^\s<>"')\]]+"#).expect("valid stderr URL regex"));
+static STDERR_BEARER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+").expect("valid bearer token regex")
+});
+static STDERR_SECRET_KV_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)\b(access_token|refresh_token|id_token|client_secret|auth_code|authorization_code|authorization|token|secret|password|passwd|api_key|apikey|code)\b(\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s,;)\]}]+)"#,
+    )
+    .expect("valid secret assignment regex")
+});
+static STDERR_AUTH_CODE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b\d+/[A-Za-z0-9._~-]{12,}\b").expect("valid auth code regex"));
+static STDERR_LONG_TOKEN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b[A-Za-z0-9_-]{24,}\b").expect("valid token regex"));
+
+/// 脱敏 `agy` 的 stderr 后再用于日志和界面提示：去掉 URL 查询参数、授权码、
+/// token 与常见密钥赋值，保留可读的原始报错文本，并压成一行。
+pub(super) fn sanitize_stderr(raw: &str) -> String {
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    let without_url_query = STDERR_URL_RE.replace_all(raw, |caps: &regex::Captures| {
+        let url = &caps[0];
+        match url.find(['?', '#']) {
+            Some(index) => format!("{}?{REDACTED}", &url[..index]),
+            None => url.to_string(),
+        }
+    });
+    let without_bearer = STDERR_BEARER_RE.replace_all(&without_url_query, "$1 <redacted>");
+    let without_assignments =
+        STDERR_SECRET_KV_RE.replace_all(&without_bearer, "${1}${2}<redacted>");
+    let without_auth_codes =
+        STDERR_AUTH_CODE_RE.replace_all(&without_assignments, "<redacted-code>");
+    let without_tokens =
+        STDERR_LONG_TOKEN_RE.replace_all(&without_auth_codes, |caps: &regex::Captures| {
+            let token = &caps[0];
+            let has_digit = token.bytes().any(|b| b.is_ascii_digit());
+            let has_upper = token.bytes().any(|b| b.is_ascii_uppercase());
+            let has_lower = token.bytes().any(|b| b.is_ascii_lowercase());
+            let looks_like_secret =
+                (token.len() >= 16 && has_digit) || (token.len() >= 24 && has_upper && has_lower);
+            if looks_like_secret {
+                REDACTED.to_string()
+            } else {
+                token.to_string()
+            }
+        });
+    let collapsed = without_tokens
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if collapsed.chars().count() <= MAX_STDERR_DETAIL_CHARS {
+        collapsed
+    } else {
+        let mut truncated: String = collapsed.chars().take(MAX_STDERR_DETAIL_CHARS).collect();
+        truncated.push('…');
+        truncated
+    }
+}
+
+/// #11036：账号未完成 Google 验证时 agy 会以非 0 退出并输出这两句之一。
+/// 只匹配这两句原文，避免把其他登录失败也误判成需要验证账号。
+fn requires_account_verification(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("account verification is required")
+        || lower.contains("verify your account to continue")
+}
+
+fn login_failure_message(raw_stderr: &str, detail: &str) -> String {
+    let base = if requires_account_verification(raw_stderr) {
+        AppError::localized(
+            "agy.account.account_verification_required",
+            "此 Antigravity 账号需要先完成 Google 账号验证。请先在 Antigravity 桌面端或终端运行 agy login 完成验证，再回授权中心导入。",
+            "This Antigravity account requires Google account verification first. Complete verification in the Antigravity desktop app or with agy login in a terminal, then import it in Auth Center.",
+        )
+        .to_string()
+    } else {
+        AppError::localized(
+            "agy.account.acp_failed",
+            "Antigravity 登录未完成，请重试",
+            "Antigravity sign-in did not complete. Please try again.",
+        )
+        .to_string()
+    };
+    if detail.is_empty() {
+        base
+    } else {
+        format!("{base}: {detail}")
+    }
+}
+
 async fn wait_for_cancel(rx: &mut watch::Receiver<bool>) {
     while !*rx.borrow_and_update() {
         if rx.changed().await.is_err() {
@@ -707,12 +803,14 @@ pub(super) async fn wait_for_plan_prompt(mut rx: watch::Receiver<bool>) {
     }
 }
 
-/// 持续排空子进程输出（避免后续输出触发 BrokenPipe），
-/// 并在 `agy login --no-browser` 输出多 Plan 交互选择提示（无尾随换行）时通知上层中止等待。
+/// 持续排空子进程输出（避免后续输出触发 BrokenPipe），并在 `agy login --no-browser`
+/// 输出多 Plan 交互选择提示（无尾随换行）时通知上层中止等待；传入 `capture` 时
+/// 同时保留有限长度的原始输出供失败时脱敏展示。
 pub(super) async fn drain_output_with_plan_detection<R: AsyncRead + Unpin>(
     mut reader: R,
     detect_plan_prompt: bool,
     mut plan_prompt_tx: Option<watch::Sender<bool>>,
+    capture: Option<Arc<StdMutex<Vec<u8>>>>,
 ) {
     let mut buf = [0u8; 4096];
     let mut tail: Vec<u8> = Vec::new();
@@ -721,6 +819,13 @@ pub(super) async fn drain_output_with_plan_detection<R: AsyncRead + Unpin>(
         match reader.read(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
+                if let Some(capture) = capture.as_ref() {
+                    let mut captured = capture.lock_recover();
+                    let remaining = MAX_STDERR_CAPTURE_BYTES.saturating_sub(captured.len());
+                    if remaining > 0 {
+                        captured.extend_from_slice(&buf[..n.min(remaining)]);
+                    }
+                }
                 if detect_plan_prompt && plan_prompt_tx.is_some() {
                     tail.extend_from_slice(&buf[..n]);
                     if tail
@@ -794,13 +899,16 @@ impl RunningAcpLogin {
 
         let detect_plan_prompt = mode == InAppLoginMode::CliLoginNoBrowser;
         let (plan_prompt_tx, plan_prompt_rx) = watch::channel(false);
-        if let Some(stderr) = stderr_pipe {
+        let stderr_capture = Arc::new(StdMutex::new(Vec::new()));
+        let mut stderr_task = stderr_pipe.map(|stderr| {
+            let capture = Arc::clone(&stderr_capture);
             tokio::spawn(drain_output_with_plan_detection(
                 stderr,
                 detect_plan_prompt,
                 Some(plan_prompt_tx.clone()),
-            ));
-        }
+                Some(capture),
+            ))
+        });
 
         let Some(stdout) = stdout_pipe else {
             guard.kill_and_wait().await;
@@ -847,6 +955,7 @@ impl RunningAcpLogin {
             stdout_reader,
             detect_plan_prompt,
             Some(plan_prompt_tx),
+            None,
         ));
 
         let stdin = Arc::new(Mutex::new(stdin_pipe));
@@ -855,40 +964,64 @@ impl RunningAcpLogin {
         let (done_tx, done_rx) = oneshot::channel();
 
         tokio::spawn(async move {
-            let outcome = tokio::select! {
-                status = guard.wait_for_parent() => {
-                    match status {
-                        Ok(s) if s.success() => AcpLoginExit {
-                            success: true,
-                            message: String::new(),
-                        },
-                        Ok(s) => {
-                            log::warn!("[AgyAcpLogin] {display_cmd} 异常退出 (exit={:?})", s.code());
-                            AcpLoginExit {
-                                success: false,
-                                message: AppError::localized(
-                                    "agy.account.acp_failed",
-                                    "Antigravity 登录未完成，请重试",
-                                    "Antigravity sign-in did not complete. Please try again.",
-                                )
-                                .to_string(),
-                            }
-                        }
-                        Err(error) => {
-                            log::warn!("[AgyAcpLogin] 等待 {display_cmd} 退出失败: {error}");
-                            AcpLoginExit {
-                                success: false,
-                                message: AppError::localized(
-                                    "agy.account.acp_failed",
-                                    "Antigravity 登录未完成，请重试",
-                                    "Antigravity sign-in did not complete. Please try again.",
-                                )
-                                .to_string(),
-                            }
-                        }
+            enum ParentOutcome {
+                Exit(std::io::Result<std::process::ExitStatus>),
+                PlanPrompt,
+                Cancelled,
+                TimedOut,
+            }
+
+            let parent_outcome = tokio::select! {
+                status = guard.wait_for_parent() => ParentOutcome::Exit(status),
+                _ = wait_for_plan_prompt(plan_prompt_rx) => ParentOutcome::PlanPrompt,
+                _ = wait_for_cancel(&mut cancel_rx) => ParentOutcome::Cancelled,
+                _ = tokio::time::sleep(timeout) => ParentOutcome::TimedOut,
+            };
+            // 正常退出、失败、取消和超时都清理后代；保留父进程的真实退出结果。
+            guard.kill_and_wait().await;
+            let outcome = match parent_outcome {
+                ParentOutcome::Exit(Ok(status)) if status.success() => AcpLoginExit {
+                    success: true,
+                    message: String::new(),
+                },
+                ParentOutcome::Exit(Ok(status)) => {
+                    if let Some(task) = stderr_task.take() {
+                        let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
+                    }
+                    let raw_stderr = {
+                        let captured = stderr_capture.lock_recover();
+                        String::from_utf8_lossy(&captured).into_owned()
+                    };
+                    let detail = sanitize_stderr(&raw_stderr);
+                    if detail.is_empty() {
+                        log::warn!(
+                            "[AgyAcpLogin] {display_cmd} 异常退出 (exit={:?})",
+                            status.code()
+                        );
+                    } else {
+                        log::warn!(
+                            "[AgyAcpLogin] {display_cmd} 异常退出 (exit={:?}), stderr: {detail}",
+                            status.code()
+                        );
+                    }
+                    AcpLoginExit {
+                        success: false,
+                        message: login_failure_message(&raw_stderr, &detail),
                     }
                 }
-                _ = wait_for_plan_prompt(plan_prompt_rx) => {
+                ParentOutcome::Exit(Err(error)) => {
+                    log::warn!("[AgyAcpLogin] 等待 {display_cmd} 退出失败: {error}");
+                    AcpLoginExit {
+                        success: false,
+                        message: AppError::localized(
+                            "agy.account.acp_failed",
+                            "Antigravity 登录未完成，请重试",
+                            "Antigravity sign-in did not complete. Please try again.",
+                        )
+                        .to_string(),
+                    }
+                }
+                ParentOutcome::PlanPrompt => {
                     log::warn!("[AgyAcpLogin] {display_cmd} 需要交互选择订阅计划，终止应用内登录");
                     AcpLoginExit {
                         success: false,
@@ -900,31 +1033,25 @@ impl RunningAcpLogin {
                         .to_string(),
                     }
                 }
-                _ = wait_for_cancel(&mut cancel_rx) => {
-                    AcpLoginExit {
-                        success: false,
-                        message: AppError::localized(
-                            "agy.account.acp_cancelled",
-                            "Antigravity 登录已取消",
-                            "Antigravity sign-in was cancelled.",
-                        )
-                        .to_string(),
-                    }
-                }
-                _ = tokio::time::sleep(timeout) => {
-                    AcpLoginExit {
-                        success: false,
-                        message: AppError::localized(
-                            "agy.account.acp_timeout",
-                            "Antigravity 登录超时，请重试",
-                            "Antigravity sign-in timed out. Please try again.",
-                        )
-                        .to_string(),
-                    }
-                }
+                ParentOutcome::Cancelled => AcpLoginExit {
+                    success: false,
+                    message: AppError::localized(
+                        "agy.account.acp_cancelled",
+                        "Antigravity 登录已取消",
+                        "Antigravity sign-in was cancelled.",
+                    )
+                    .to_string(),
+                },
+                ParentOutcome::TimedOut => AcpLoginExit {
+                    success: false,
+                    message: AppError::localized(
+                        "agy.account.acp_timeout",
+                        "Antigravity 登录超时，请重试",
+                        "Antigravity sign-in timed out. Please try again.",
+                    )
+                    .to_string(),
+                },
             };
-            // 正常退出、失败、取消和超时都清理后代；保留父进程的真实退出结果。
-            guard.kill_and_wait().await;
             *stdin_for_waiter.lock().await = None;
             let _ = done_tx.send(outcome);
             // cancel_and_wait 的完成信号，必须晚于进程回收与 stdin 关闭。
